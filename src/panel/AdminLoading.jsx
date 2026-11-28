@@ -1,4 +1,6 @@
 import "./adminLoading.css";
+import { useContext } from "react";
+import { AdminContentPending } from "./adminActions";
 
 export default function AdminLoading({ children, fullscreen = false }) {
   return (
@@ -13,10 +15,11 @@ export default function AdminLoading({ children, fullscreen = false }) {
 }
 
 export function AdminInitialContent({ children, loading, label }) {
+  const ancestorPending = useContext(AdminContentPending);
   return <div className="admin-initial-content" aria-busy={loading}>
     {loading && <AdminLoading>Cargando {label}…</AdminLoading>}
     <div className={loading ? "admin-initial-content__pending" : undefined} inert={loading ? "" : undefined} aria-hidden={loading || undefined}>
-      {children}
+      <AdminContentPending.Provider value={ancestorPending || loading}>{children}</AdminContentPending.Provider>
     </div>
   </div>;
 }

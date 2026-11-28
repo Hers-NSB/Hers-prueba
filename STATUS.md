@@ -2,6 +2,14 @@
 
 Verificado el 24 de noviembre de 2026. El [PR #22](https://github.com/Hers-NSB/Hers-prueba/pull/22) publicó la actualización de los paneles, Finanzas y Dropper desde el commit `b449922`.
 
+## Mejoras de Dropper y notificaciones
+
+La rama `codex/mejoras-dropper-notificaciones` añade los gráficos diarios por modelo y el desglose horario del historial. La consulta del resumen diario separa los datos mensuales del sondeo. Drops manuales carga la lista de modelos al abrir el editor y Windows obtiene los perfiles y su estado en una sola consulta D1.
+
+Aplica [0003_manual_drop_send_now.sql](dropper/cloudflare/migrations/0003_manual_drop_send_now.sql) en la D1 `hers-prueba` antes de desplegar el Worker integrado. «Enviar ahora» inicia la cadena y el cron continúa las publicaciones pendientes en orden. Cada cadena se registra una vez por día de Caracas. Las cadenas existentes conservan sus horas hasta que se guarden con una hora común.
+
+El Worker exige una reserva válida para entregar credenciales del bot. El ejecutable de Windows necesita la versión con soporte de reservas.
+
 ## Integración en revisión
 
 El [PR #24](https://github.com/Hers-NSB/Hers-prueba/pull/24) integra Dropper en `hers-prueba`. La administración usa la sesión verificada de HERS y la contraseña de conexión de Windows se administra en **Conectores → Bots**. La nueva D1 `hers-prueba` usa credenciales recién creadas. Los cuatro perfiles conservan su identidad y requieren registrar los tokens de Telegram. Se verificaron 2.738 publicaciones únicas en la nueva D1. Las migraciones de Finanzas y el bucket privado de fotos ya están aplicados en Supabase. La función privada `manual-drop-photo` autentica al Worker antes de leer las fotos de drops manuales. La publicación del Worker y la verificación del ejecutable se registran al completar el despliegue.

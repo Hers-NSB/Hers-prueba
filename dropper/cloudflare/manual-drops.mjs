@@ -18,7 +18,9 @@ function configured(env) {
 export async function listManualDrops(env) {
   const today = dayFormat.format(new Date());
   const [chains, steps, deliveries] = await env.DB.batch([
-    env.DB.prepare('SELECT id, creator_id, creator_name, name, enabled, start_date, revision FROM manual_drop_chains ORDER BY name COLLATE NOCASE, id'),
+    env.DB.prepare(`SELECT c.id, c.creator_id, c.creator_name, c.name, c.enabled, c.start_date, c.revision, c.send_now_date,
+      EXISTS (SELECT 1 FROM manual_drop_deliveries d WHERE d.chain_id=c.id AND d.local_date=?) AS started_today
+      FROM manual_drop_chains c ORDER BY name COLLATE NOCASE, id`).bind(today),
     env.DB.prepare('SELECT * FROM manual_drop_steps ORDER BY position'),
     env.DB.prepare(`SELECT c.name, s.position, s.state, s.error FROM manual_drop_deliveries s
       JOIN manual_drop_chains c ON c.id=s.chain_id
@@ -27,7 +29,7 @@ export async function listManualDrops(env) {
   ]);
   const byChain = new Map(chains.results.map((chain) => [chain.id, { ...chain, steps: [] }]));
   for (const step of steps.results) byChain.get(step.chain_id)?.steps.push(step);
-  return { chains: [...byChain.values()], deliveries: deliveries.results, photos_configured: configured(env) };
+  return { chains: [...byChain.values()], deliveries: deliveries.results, today, photos_configured: configured(env) };
 }
 
 export async function saveManualDrops(env, input, readCreators, fail, now=new Date()) {
@@ -62,10 +64,10 @@ export async function saveManualDrops(env, input, readCreators, fail, now=new Da
         OR EXISTS (SELECT 1 FROM manual_drop_chains WHERE id=? AND revision=?)
       ON CONFLICT(id) DO UPDATE SET creator_id=excluded.creator_id, creator_name=excluded.creator_name,
         name=excluded.name, enabled=excluded.enabled, start_date=excluded.start_date, revision=excluded.revision, write_id=excluded.write_id
-      WHERE manual_drop_chains.revision=? AND NOT EXISTS (
+      WHERE manual_drop_chains.revision=? AND COALESCE(manual_drop_chains.send_now_date, '')<>? AND NOT EXISTS (
         SELECT 1 FROM manual_drop_deliveries WHERE chain_id=excluded.id AND local_date=?
       )`).bind(input.id,input.creator_id,creator.name,input.name.trim(),Number(input.enabled),start,next,writeId,
-        input.revision,input.id,input.revision,input.revision,today),
+        input.revision,input.id,input.revision,input.revision,today,today),
     env.DB.prepare(`DELETE FROM manual_drop_steps WHERE chain_id=? AND EXISTS (SELECT 1 FROM manual_drop_chains WHERE id=? AND write_id=?)`).bind(input.id,input.id,writeId),
     ...input.steps.map((step,index) => env.DB.prepare(`INSERT INTO manual_drop_steps
       (chain_id, position, send_time, text, photo)
@@ -77,6 +79,16 @@ export async function saveManualDrops(env, input, readCreators, fail, now=new Da
   if (!update[0].meta.changes) throw fail(409, 'La cadena cambió o ya comenzó a enviarse hoy. Actualiza el panel.');
 }
 
+export async function queueManualDrop(env, { id, revision }, fail, now = new Date()) {
+  if (!idPattern.test(id ?? '') || !Number.isSafeInteger(revision)) throw fail(400, 'Cadena inválida');
+  const day = dayFormat.format(now);
+  const queued = await env.DB.prepare(`UPDATE manual_drop_chains SET send_now_date=?
+    WHERE id=? AND revision=? AND NOT EXISTS (
+      SELECT 1 FROM manual_drop_deliveries WHERE chain_id=? AND local_date=?
+    ) AND (send_now_date IS NULL OR send_now_date<>?)`).bind(day,id,revision,id,day,day).run();
+  if (!queued.meta.changes) throw fail(409, 'La cadena cambió o ya fue enviada o encolada hoy. Actualiza el panel.');
+}
+
 class DeliveryError extends Error {
   constructor(message, state='failed', retryAt=0) {
     super(message);
@@ -85,39 +97,55 @@ class DeliveryError extends Error {
   }
 }
 
+async function deliveryRequest(stage, read) {
+  try { return await read(); }
+  catch (error) {
+    throw new DeliveryError(`${stage} · ${['AbortError','TimeoutError'].includes(error.name)
+      ? 'Tiempo de espera agotado' : 'Error de conexión'}`);
+  }
+}
+
+async function readDeliveryJson(response, message) {
+  const content = await response.json().catch(() => null);
+  if (!content || typeof content !== 'object') throw new DeliveryError(message);
+  return content;
+}
+
 async function preparePhoto(step, base, env, ask, send) {
   const type = step.photo.endsWith('.png') ? 'image/png' : 'image/jpeg';
   const extension = type === 'image/png' ? 'png' : 'jpg';
   const query = new URLSearchParams({path:step.photo});
-  const photo = await send(`${env.SUPABASE_URL}/functions/v1/manual-drop-photo?${query}`, {
+  const photo = await deliveryRequest('Descargar foto privada', () => send(`${env.SUPABASE_URL}/functions/v1/manual-drop-photo?${query}`, {
     redirect:'error', signal:AbortSignal.timeout(40_000),
     headers:{'X-HERS-Photo-Token':env.DROPPER_PHOTO_TOKEN},
-  });
-  if (!photo.ok) throw new DeliveryError('No se pudo descargar la foto privada');
+  }));
+  if (!photo.ok) throw new DeliveryError(`Storage rechazó la descarga de la foto (HTTP ${photo.status})`);
   const bytes = await photo.arrayBuffer();
   if (bytes.byteLength > 10_485_760) throw new DeliveryError('La foto excede 10 MB');
 
-  const profileResponse = await ask(base+'/users/me');
-  const profile = profileResponse.ok ? await profileResponse.json()
+  const profileResponse = await deliveryRequest('Consultar perfil de AgencyKey', () => ask(base+'/users/me'));
+  const profile = profileResponse.ok ? await readDeliveryJson(profileResponse, 'AgencyKey devolvió un perfil de modelo inválido')
     : profileResponse.status === 400 ? savedProfiles[String(step.creator_id)] : null;
   const settings = profile?.upload?.geoUploadArgs;
   if (!settings || String(profile.id) !== String(step.creator_id) ||
       String(settings.additional?.user) !== String(step.creator_id))
-    throw new DeliveryError('No se pudo verificar la configuración de fotos de la modelo');
+    throw new DeliveryError(`No se pudo verificar la configuración de fotos de la modelo (AgencyKey /users/me, HTTP ${profileResponse.status})`);
 
   const filename = `dropper-${crypto.randomUUID()}.${extension}`;
   const key = `upload/${crypto.randomUUID()}/${String(crypto.getRandomValues(new Uint32Array(1))[0]).padStart(12,'0')}/${filename}`;
-  const signedResponse = await ask(base+'/upload/signed/create', {key, parts:1, contentType:type, secure:false, userPrefix:'upload'});
-  if (!signedResponse.ok) throw new DeliveryError('AgencyKey rechazó la solicitud de carga de foto');
-  const signed = await signedResponse.json();
-  const putUrl = new URL(signed.putUrl);
-  if (putUrl.origin !== 'https://of2transcoder.s3-accelerate.amazonaws.com' || putUrl.username || putUrl.password || !putUrl.search)
+  const signedResponse = await deliveryRequest('Solicitar la URL de carga a AgencyKey', () =>
+    ask(base+'/upload/signed/create', {key, parts:1, contentType:type, secure:false, userPrefix:'upload'}));
+  if (!signedResponse.ok) throw new DeliveryError(`AgencyKey rechazó la solicitud de carga de foto (HTTP ${signedResponse.status})`);
+  const signed = await readDeliveryJson(signedResponse, 'AgencyKey devolvió una respuesta inválida al solicitar la carga');
+  const putUrl = URL.canParse(signed?.putUrl) ? new URL(signed.putUrl) : null;
+  if (putUrl?.origin !== 'https://of2transcoder.s3-accelerate.amazonaws.com' || putUrl.username || putUrl.password || !putUrl.search)
     throw new DeliveryError('La carga de fotos devolvió un destino inválido');
-  const upload = await send(putUrl, {method:'PUT', body:bytes, headers:{'Content-Type':type},
-    redirect:'error', signal:AbortSignal.timeout(45_000)});
+  const upload = await deliveryRequest('Subir foto', () => send(putUrl, {method:'PUT', body:bytes, headers:{'Content-Type':type},
+    redirect:'error', signal:AbortSignal.timeout(45_000)}));
   const etag = upload.headers.get('ETag');
-  if (!upload.ok || !etag || signed.key !== key || typeof signed.uploadToken !== 'string')
-    throw new DeliveryError('No se pudo subir la foto');
+  if (!upload.ok) throw new DeliveryError(`El servidor rechazó la carga de foto (HTTP ${upload.status})`);
+  if (!etag || signed.key !== key || typeof signed.uploadToken !== 'string')
+    throw new DeliveryError('La carga de foto no devolvió una confirmación válida');
 
   const fields = {
     preset:settings.preset, isDelay:String(settings.isDelay), needThumbs:String(settings.needThumbs),
@@ -130,11 +158,11 @@ async function preparePhoto(step, base, env, ask, send) {
   }
   const body = new FormData();
   for (const [name,value] of Object.entries(fields)) body.append(name,value);
-  const converted = await send('https://convert.onlyfans.com/file/upload', {
+  const converted = await deliveryRequest('Procesar foto', () => send('https://convert.onlyfans.com/file/upload', {
     method:'POST', body, redirect:'error', signal:AbortSignal.timeout(45_000),
-  });
-  if (!converted.ok) throw new DeliveryError('No se pudo procesar la foto');
-  const output = await converted.json();
+  }));
+  if (!converted.ok) throw new DeliveryError(`OnlyFans rechazó el procesamiento de la foto (HTTP ${converted.status})`);
+  const output = await readDeliveryJson(converted, 'OnlyFans devolvió una respuesta inválida al procesar la foto');
   const attachment = {processId:output.processId, host:output.host, extra:output.extra, name:filename};
   if (!Object.values(attachment).every(value => typeof value === 'string' && value))
     throw new DeliveryError('El procesamiento no confirmó el adjunto');
@@ -174,19 +202,20 @@ async function publish(step, env, key, send) {
   return String(id);
 }
 
-export async function runManualDrops(env, instant, readAgencyKey, send=fetch) {
+export async function runManualDrops(env, instant, readAgencyKey, send=fetch, chainId=null) {
   if (!env.DB) return;
   const day=dayFormat.format(instant);
   const hour=timeFormat.format(instant);
   const {results}=await env.DB.prepare(`SELECT s.*, c.creator_id, c.creator_name, c.revision
     FROM manual_drop_chains c JOIN manual_drop_steps s ON s.chain_id=c.id
     LEFT JOIN manual_drop_deliveries d ON d.chain_id=c.id AND d.position=s.position AND d.local_date=?
-    WHERE c.enabled=1 AND c.start_date<=? AND s.send_time<=?
+    WHERE (c.send_now_date=? OR (c.enabled=1 AND c.start_date<=? AND s.send_time<=?))
+      AND (? IS NULL OR c.id=?)
       AND (d.state IS NULL OR d.state='retry' AND d.retry_at<=?)
       AND NOT EXISTS (SELECT 1 FROM manual_drop_steps p WHERE p.chain_id=c.id AND p.position<s.position
         AND NOT EXISTS (SELECT 1 FROM manual_drop_deliveries q
           WHERE q.chain_id=c.id AND q.local_date=? AND q.position=p.position AND q.state='published'))
-    ORDER BY s.send_time, c.id LIMIT 20`).bind(day,day,hour,Date.now(),day).all();
+    ORDER BY s.send_time, c.id LIMIT 20`).bind(day,day,day,hour,chainId,chainId,Date.now(),day).all();
   if (!results.length) return;
   const key=await readAgencyKey();
   if (!key) throw new Error('Configura la clave de AgencyKey para enviar drops manuales');
@@ -195,10 +224,10 @@ export async function runManualDrops(env, instant, readAgencyKey, send=fetch) {
     const claimTime=Date.now();
     const claimed=await env.DB.prepare(`INSERT INTO manual_drop_deliveries (chain_id, local_date, position, state, updated_at)
       SELECT ?, ?, ?, 'publishing', ? WHERE EXISTS (
-        SELECT 1 FROM manual_drop_chains WHERE id=? AND revision=? AND enabled=1
+        SELECT 1 FROM manual_drop_chains WHERE id=? AND revision=? AND (enabled=1 OR send_now_date=?)
       ) ON CONFLICT (chain_id, local_date, position) DO UPDATE SET state='publishing', updated_at=excluded.updated_at
         WHERE state='retry' AND retry_at<=excluded.updated_at`)
-      .bind(step.chain_id,day,step.position,claimTime,step.chain_id,step.revision).run();
+      .bind(step.chain_id,day,step.position,claimTime,step.chain_id,step.revision,day).run();
     if (!claimed.meta.changes) continue;
     let postId;
     try {

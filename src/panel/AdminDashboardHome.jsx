@@ -9,7 +9,7 @@ import { loadOverview } from "./finanzas/financeData";
 import Overview from "./finanzas/Overview";
 import ActiveBots from "./dropper/ActiveBots";
 
-export default function AdminDashboardHome({ revision, notices, onDismiss }) {
+export default function AdminDashboardHome({ revision, notices, onDismiss, onReadAll }) {
   const [completed, setCompleted] = useState(null);
   const [botsCompleted, setBotsCompleted] = useState(null);
   const [report, setReport] = useState(null);
@@ -25,8 +25,8 @@ export default function AdminDashboardHome({ revision, notices, onDismiss }) {
       if (signal.aborted) return;
       setReport({ range, data: { ...period, commissions: [] } });
       setFinanceError("");
-    }).catch(() => {
-      if (!signal.aborted) setFinanceError("No se pudo consultar el resumen financiero del mes");
+    }).catch((error) => {
+      if (!signal.aborted) setFinanceError(`Resumen financiero del mes · ${error.message}`);
     });
 
     async function loadCount() {
@@ -37,8 +37,8 @@ export default function AdminDashboardHome({ revision, notices, onDismiss }) {
       setCount(result.count);
       setApplicationsError("");
     }
-    const applications = loadCount().catch(() => {
-      if (!signal.aborted) setApplicationsError("No se pudo consultar el conteo de postulaciones");
+    const applications = loadCount().catch((error) => {
+      if (!signal.aborted) setApplicationsError(`Conteo de postulaciones · ${error.message}`);
     });
     void Promise.all([finance, applications]).then(() => { if (!signal.aborted) setCompleted(revision); });
     return () => controller.abort();
@@ -46,6 +46,7 @@ export default function AdminDashboardHome({ revision, notices, onDismiss }) {
 
   const dialog = useRef(null);
   const notifications = Object.entries(notices);
+  const unread = notifications.filter(([, notice]) => notice.unread).length;
   return <AdminInitialContent loading={completed === null || botsCompleted === null} label="Inicio">
   <section className="admin-dashboard-home">
     <div className="admin-dashboard-hero">
@@ -53,9 +54,9 @@ export default function AdminDashboardHome({ revision, notices, onDismiss }) {
       <div className="admin-dashboard-hero__actions">
         <div className="admin-dashboard-hero__mark"><img src="/HERSl.jpg" alt="HERS" /></div>
         <button type="button" className="admin-notifications-button" aria-haspopup="dialog"
-          aria-label={`Notificaciones (${notifications.length})`} onClick={() => dialog.current.showModal()}>
+          aria-label={`Notificaciones (${unread} sin leer)`} onClick={() => dialog.current.showModal()}>
           <Bell size={21} aria-hidden="true" />
-          {notifications.length > 0 && <span aria-hidden="true">{notifications.length}</span>}
+          {unread > 0 && <span aria-hidden="true">{unread > 99 ? "99+" : unread}</span>}
         </button>
       </div>
     </div>
@@ -77,14 +78,19 @@ export default function AdminDashboardHome({ revision, notices, onDismiss }) {
         <h2 id="admin-notifications-title">Notificaciones</h2>
         <form method="dialog"><button type="submit" aria-label="Cerrar notificaciones"><X size={18} /></button></form>
       </header>
-      <div aria-live="polite">
-        {notifications.length ? <ul>{notifications.map(([id, { section, message }]) => <li key={id}>
-          <span><strong>{section}</strong> · {message}</span>
-          <button type="button" aria-label={`Descartar aviso de ${section}`} onClick={() => onDismiss(id)}>
-            <X size={17} aria-hidden="true" />
-          </button>
-        </li>)}</ul> : <p>Sin notificaciones</p>}
-      </div>
+      {unread > 0 && <button type="button" className="admin-notifications-read" onClick={onReadAll}>Marcar todas como leídas</button>}
+      {notifications.length ? [["error", "Errores"], ["success", "Confirmaciones"]].map(([type, label]) => {
+        const entries = notifications.filter(([, notice]) => notice.type === type);
+        return entries.length > 0 && <section key={type} className="admin-notifications-group">
+          <h3>{label}</h3>
+          <ul>{entries.map(([id, { section, message, unread }]) => <li key={id} data-unread={unread}>
+            <span><strong>{section}</strong> · {message}</span>
+            <button type="button" aria-label={`Descartar aviso de ${section}`} onClick={() => onDismiss(id)}>
+              <X size={17} aria-hidden="true" />
+            </button>
+          </li>)}</ul>
+        </section>;
+      }) : <p>Sin notificaciones</p>}
     </dialog>
   </section>
   </AdminInitialContent>;

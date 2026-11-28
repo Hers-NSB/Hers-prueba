@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS manual_drop_chains (
   enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
   start_date TEXT NOT NULL,
   revision INTEGER NOT NULL,
-  write_id TEXT NOT NULL
+  write_id TEXT NOT NULL,
+  send_now_date TEXT
 );
 
 CREATE TABLE IF NOT EXISTS manual_drop_steps (

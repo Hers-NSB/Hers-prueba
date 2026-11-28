@@ -73,6 +73,21 @@ export async function admin(env,method,path,body,headers={}) {
   const cookie=login.headers.get('set-cookie').split(';')[0];
   return request(env,method,path,body,{Cookie:cookie,...headers});
 }
-export function desktop(env,method,path,body,code=env.ACCESS_TOKEN) {
-  return request(env,method,path,body,{Authorization:'Bearer '+code,'X-Recorder-Protocol':'2'});
+export async function desktop(env,method,path,body,code=env.ACCESS_TOKEN) {
+  const headers = {Authorization:'Bearer '+code,'X-Recorder-Protocol':'2'};
+  const target = path.match(/^(.+)\/credentials$/)?.[1];
+  if (!target) return request(env,method,path,body,headers);
+  const profiles = await request(env,'GET','/v1/profile-revisions',undefined,headers);
+  if (!profiles.ok) return profiles;
+  const {profiles:rows} = await profiles.json();
+  const profile = rows.find(({id}) => target === '/v1/profiles/'+id);
+  if (!profile) return request(env,method,path,body,headers);
+  headers['X-Dropper-Instance'] = crypto.randomUUID().replaceAll('-', '');
+  const acquired = await request(env,'POST',target+'/lease',{revision:profile.revision},headers);
+  if (!acquired.ok) return acquired;
+  try {
+    return await request(env,method,path,body,headers);
+  } finally {
+    await request(env,'DELETE',target+'/lease',undefined,headers);
+  }
 }

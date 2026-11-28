@@ -1,4 +1,4 @@
-import {listManualDrops, runManualDrops, saveManualDrops} from './manual-drops.mjs';
+import {listManualDrops, queueManualDrop, runManualDrops, saveManualDrops} from './manual-drops.mjs';
 import {test,beforeEach} from 'node:test';
 import assert from 'node:assert/strict';
 import {makeEnvironment,installUpstream,request,admin,desktop,firstId,secondId,firstToken,secondToken,input} from './test-support.mjs';
@@ -60,6 +60,8 @@ test('HERS uses the same history and bot settings with a verified Supabase admin
    manual:false,confirmed_at:Date.parse(day+'T12:00:00Z')/1000};
   assert.equal((await desktop(env,'POST','/v1/drop-publications',{posts:[post]})).status,200);
   assert.equal((await (await call('GET','/drops?date='+day)).json()).drops[0].automatic,1);
+  assert.deepEqual((await (await call('GET','/drops-month?month=2026-11')).json()).rows,
+    [{date:day,creator_id:52,creator_name:'Lilith',drops:1,posts:1}]);
   const connect=await call('POST','/recording-session/connect',{request_id:firstId});
   assert.equal(connect.status,202);
   const {job}=await (await desktop(env,'POST','/v1/recording-desktop-job')).json();
@@ -604,7 +606,9 @@ test('only one desktop instance can reserve a bot, with status and daily totals'
   const owner=starts[0].ok?'a':'b';
   const other=owner==='a'?'b':'a';
   assert.equal((await call(other,'POST',credentials)).status,409);
-  assert.equal((await desktop(env,'POST',credentials)).status,409);
+  assert.equal((await request(env,'POST',credentials,undefined,{
+    Authorization:'Bearer '+env.ACCESS_TOKEN,'X-Recorder-Protocol':'2',
+  })).status,409);
   assert.equal((await call(owner,'POST',credentials)).status,200);
   assert.deepEqual((await (await admin(env,'GET','/v1/admin/active-bots')).json()).profiles,[]);
   assert.equal((await call(owner,'PUT',lease,{ready:true})).status,200);
@@ -624,6 +628,7 @@ test('only one desktop instance can reserve a bot, with status and daily totals'
   const history=await (await admin(env,'GET','/v1/admin/drops')).json();
   assert.equal(history.drops[0].recording_completed,1);
   assert.deepEqual(history.monthly,[{date:today,total:1}]);
+  assert.deepEqual(history.hourly,[{creator_id:52,hour:'08',posts:1}]);
   const status=await (await call(other,'GET','/v1/profile-revisions')).json();
   assert.equal(status.profiles[0].active_elsewhere,1);
   assert.equal(status.profiles[0].published_today,1);
@@ -720,4 +725,29 @@ test('manual chain stops after an unconfirmed post without retrying it', async (
  await run();
  assert.equal(calls,1);
  assert.equal(db.prepare('SELECT state FROM manual_drop_deliveries').get().state,'uncertain');
+});
+
+test('immediate manual send runs a paused chain once and leaves the recurring schedule intact', async () => {
+  const id = 'ed729395-a728-42c1-80b2-136013383b99';
+  const initial = new Date('2026-11-27T11:00:00Z');
+  const fail = (status, message) => Object.assign(new Error(message), {status});
+  const input = {id, creator_id:52, name:'Manual', enabled:false, revision:0,
+    steps:[{send_time:'23:00',text:'Primera',photo:null},{send_time:'23:00',text:'Segunda',photo:null}]};
+  await saveManualDrops(env,input,async()=>[{external_id:52,name:'Lilith'}],fail,initial);
+  const now = new Date('2026-11-27T12:00:00Z');
+  const revision = {id,revision:1};
+  await queueManualDrop(env,revision,fail,now);
+  await assert.rejects(queueManualDrop(env,revision,fail,now),{status:409});
+  const posts = [];
+  const send = async (_url, request) => {
+    posts.push(JSON.parse(request.body).text);
+    return Response.json({id:100+posts.length});
+  };
+  const run = (instant, chainId) => runManualDrops(env,instant,async()=>'test-key',send,chainId);
+  await run(now,id);
+  await run(now);
+  await run(now);
+  await run(new Date('2026-11-28T12:00:00Z'));
+  assert.deepEqual(posts,['Primera','Segunda']);
+  assert.equal((await listManualDrops(env)).chains[0].enabled,0);
 });

@@ -270,6 +270,7 @@ class BotPanel:
             client.acquire_bot(profile_id, self.profile['revision'])
         except CloudError as error:
             self.events.put(('lease_error', str(error)))
+            self.manager.events.put((self.manager.check_cloud_status, None))
             raise
         done = threading.Event()
         ready = threading.Event()
@@ -333,7 +334,7 @@ class BotPanel:
         if self.published_today is not None:
             details.append(f'{self.published_today} / 400')
         if self.active_elsewhere and not self.controller.running:
-            details.append('Activo en otra instancia')
+            details.append('Activo en otra PC o instancia')
         self.subtitle.configure(text=' · '.join(details))
         self.update_start_button()
 
@@ -849,6 +850,10 @@ class DropperWindow:
     def flag_updates(self, _):
         self.update_hint.set('Hay cambios disponibles')
 
+    def check_cloud_status(self, _):
+        if self.client and not self.auth_required:
+            self.check_updates()
+
     def check_updates(self):
         if self.checking_updates or self.refreshing or self.connecting:
             return
@@ -949,7 +954,7 @@ class DropperWindow:
             row = tk.Frame(self.list_frame, bg=background, padx=13, pady=12,
                            highlightbackground=ACCENT if active else BG, highlightthickness=1)
             row.pack(fill='x', pady=(0, 7))
-            color = GREEN if panel.mode == 'running' else ACCENT if panel.mode in {'starting','stopping'} else ERROR if panel.mode == 'error' else MUTED
+            color = GREEN if panel.mode == 'running' or panel.active_elsewhere else ACCENT if panel.mode in {'starting','stopping'} else ERROR if panel.mode == 'error' else MUTED
             name = label(row, f'●  {panel.profile["name"]}', color=color, bold=True, bg=background, anchor='w', wraplength=185)
             name.pack(fill='x')
             model = label(row, panel.subtitle.cget('text'), color=MUTED, size=9, bg=background, anchor='w', wraplength=185)

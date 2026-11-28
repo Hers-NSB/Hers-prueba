@@ -22,6 +22,7 @@ export default function DropperFrame({ view, title, revision, onLoaded, hidden =
       }
       if (event.data?.type === "hers-dropper-ready") {
         setReady(true);
+        setMessage((current) => current.startsWith("No se pudo cargar ") ? "" : current);
         const finished = event.data.revision ?? initialRevision.current;
         if (Number.isSafeInteger(finished) && finished > completedRevision.current) {
           completedRevision.current = finished;
@@ -49,15 +50,24 @@ export default function DropperFrame({ view, title, revision, onLoaded, hidden =
   }, [onLoaded]);
 
   useEffect(() => {
+    if (ready) return;
+    const timer = window.setTimeout(() => {
+      setMessage(`No se pudo cargar ${title}. El panel de Dropper no respondió a tiempo.`);
+      onLoaded(revision);
+    }, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [ready, revision, onLoaded, title]);
+
+  useEffect(() => {
     if (ready && revision !== initialRevision.current) {
       frame.current?.contentWindow?.postMessage({ type: "hers-dropper-refresh", revision }, window.location.origin);
     }
   }, [ready, revision]);
 
-  return <>
+  return <div className="hers-dropper-frame-panel" hidden={hidden}>
     <AdminError id={`connector-${view}`} section="Conectores" message={message} />
-    {!loaded && !hidden && <AdminLoading>Cargando {title}…</AdminLoading>}
+    {!ready && !message && !hidden && <AdminLoading>Cargando {title}…</AdminLoading>}
     <iframe ref={frame} className="hers-dropper-frame" title={title} src={`/api/admin/dropper/view/${view}`}
-      style={{ height }} onLoad={() => setLoaded(true)} hidden={!loaded || hidden} />
-  </>;
+      style={{ height }} onLoad={() => setLoaded(true)} hidden={!loaded || !ready || hidden} />
+  </div>;
 }

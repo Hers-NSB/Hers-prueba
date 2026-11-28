@@ -50,7 +50,7 @@ export default function Finanzas({ refreshRequested, clearRefresh }) {
   const loadedRevision = useRef(null);
   const [access, setAccess] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [editor, setEditor] = useState(null);
   const [payments, setPayments] = useState(null);
   const [updating, setUpdating] = useState(false);
@@ -77,7 +77,7 @@ export default function Finanzas({ refreshRequested, clearRefresh }) {
     }).catch((error) => {
       if (controller.signal.aborted) return;
       console.error("Finanzas", error.code || error.message);
-      setLoadError(true);
+      setLoadError(`No se pudieron actualizar los datos · ${error.message || error.code}`);
       setLoading(false);
     });
     return () => controller.abort();
@@ -136,14 +136,14 @@ export default function Finanzas({ refreshRequested, clearRefresh }) {
   function updateFilters(period) {
     if (period.from === filters.from && period.to === filters.to) return;
     setLoading(true);
-    setLoadError(false);
+    setLoadError("");
     setSyncError("");
     setFilters(period);
   }
 
   function reload() {
     setLoading(true);
-    setLoadError(false);
+    setLoadError("");
     refresh((value) => value + 1);
   }
   const invalid = !filters.from || !filters.to || filters.from > filters.to;
@@ -217,7 +217,7 @@ export default function Finanzas({ refreshRequested, clearRefresh }) {
     <AdminError id="finance-access" section="Finanzas" message={access === false ? "Tu cuenta no tiene acceso a Finanzas" : ""} />
     <AdminError id="finance-payroll" section="Finanzas" message={payrollError} />
     <AdminError id="finance-sync" section="Finanzas" message={syncError} />
-    <AdminError id="finance-load" section="Finanzas" message={loadError ? "No se pudieron actualizar los datos" : ""} />
+    <AdminError id="finance-load" section="Finanzas" message={loadError} />
     {access && <>
       <nav className="hf-tabs" aria-label="Secciones de Finanzas">
         {tabs.map((item) => <button type="button" key={item} aria-pressed={tab === item} onClick={() => setTab(item)}>{item}</button>)}

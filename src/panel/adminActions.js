@@ -1,6 +1,7 @@
-import { createContext, useContext, useEffect, useLayoutEffect } from "react";
+import { createContext, createElement, useContext, useEffect, useLayoutEffect, useState } from "react";
 
 export const AdminActions = createContext(null);
+export const AdminContentPending = createContext(false);
 
 export function useAdminRefresh(section, refresh, requested, clear, busy) {
   const actions = useContext(AdminActions);
@@ -17,18 +18,33 @@ export function useAdminRefresh(section, refresh, requested, clear, busy) {
   }, [requested, busy, clear, refresh]);
 }
 
-export const AdminError = AdminNotice;
+export function AdminError(props) {
+  return createElement(AdminNotice, { ...props, type: "error" });
+}
 
-export function AdminNotice({ id, section, message }) {
+export function AdminNotice({ id, section, message, type = "success" }) {
   const setErrors = useContext(AdminActions)?.setErrors;
   useEffect(() => {
+    if (!message) return;
     setErrors?.((current) => {
-      if (current[id]?.message === message || (!message && !current[id])) return current;
-      const next = { ...current };
-      if (message) next[id] = { section, message };
-      else delete next[id];
-      return next;
+      if (current[id]?.message === message) return current;
+      return { ...current, [id]: { section, message, type, unread: true } };
     });
-  }, [id, message, section, setErrors]);
-  return null;
+  }, [id, message, section, type, setErrors]);
+
+  const loading = useContext(AdminContentPending);
+  return !loading && message && createElement(FloatingNotice, { key: message, message, type });
+}
+
+function FloatingNotice({ message, type }) {
+  const [visible, setVisible] = useState(true);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setVisible(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return visible && createElement("div", {
+    className: "admin-panel-toast",
+    "data-type": type,
+    role: type === "error" ? "alert" : "status",
+  }, message);
 }

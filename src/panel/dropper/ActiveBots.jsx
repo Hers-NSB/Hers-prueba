@@ -13,9 +13,9 @@ export default function ActiveBots({ revision, section, onLoaded }) {
       controller?.abort();
       const request = new AbortController();
       controller = request;
-      dropperApi("/active-bots", "GET", undefined, request.signal).then(({ profiles }) => {
+      dropperApi("/active-bots", "GET", undefined, request.signal).then(({ profiles, bots }) => {
         if (request.signal.aborted) return;
-        setProfiles(profiles);
+        setProfiles(section === "Inicio" ? profiles : bots ?? profiles);
         setError("");
       }).catch((failure) => {
         if (!request.signal.aborted) setError(failure.message);
@@ -24,19 +24,20 @@ export default function ActiveBots({ revision, section, onLoaded }) {
     read();
     const timer = window.setInterval(() => { if (!document.hidden) read(); }, 30_000);
     return () => { window.clearInterval(timer); controller?.abort(); };
-  }, [revision, onLoaded]);
+  }, [revision, onLoaded, section]);
 
   return <section className="admin-stat-card hers-dropper-bots">
     <AdminError id={`bots-${section}`} section={section} message={error} />
     <span className="admin-stat-card__label">Bots activos de Dropper</span>
     {section === "Inicio" ? <strong className="hers-dropper-online-row">
       {profiles?.length ?? "—"}{Boolean(profiles?.length) && <Online />}
-    </strong> : profiles?.length ? <ul>{profiles.map(({ id, creator }) =>
-      <li className="hers-dropper-online-row" key={id}>{creator.name} <Online /></li>
-    )}</ul> : profiles && <span>Sin bots en línea</span>}
+    </strong> : profiles?.length ? <ul>{profiles.map(({ id, creator, online = true }) =>
+      <li className="hers-dropper-online-row" key={id}>{creator.name} <Online online={online} /></li>
+    )}</ul> : profiles && <span>Sin bots configurados</span>}
   </section>;
 }
 
-function Online() {
-  return <span className="hers-dropper-online" role="img" aria-label="En línea" />;
+function Online({ online = true }) {
+  const status = online ? "En línea" : "Apagado";
+  return <span className="hers-dropper-online" data-online={online} role="img" aria-label={status} title={status} />;
 }

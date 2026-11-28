@@ -751,3 +751,44 @@
   gap: 8px;
   margin-bottom: .75rem;
 }
+
+.admin-dashboard-home, .admin-stat-card, .admin-module-view, .hf-section,
+.hf-dialog, .hers-dropper-frame-panel { position: relative; }
+.hf-dialog { position: fixed; }
+.admin-panel-toast {
+  position: absolute;
+  z-index: 6;
+  inset-block-start: .65rem;
+  inset-inline-end: .65rem;
+  width: max-content;
+  max-width: calc(100% - 1.3rem);
+  padding: .65rem .9rem;
+  border: 1px solid #548971;
+  border-radius: 10px;
+  background: #211d19;
+  color: #f2dec9;
+  box-shadow: 0 6px 24px #0008;
+  overflow-wrap: anywhere;
+}
+.admin-panel-toast[data-type="error"] { border-color: #a65b5b; }
+.admin-overlay .admin-notifications-button span {
+  position: absolute;
+  inset: -.3rem -.35rem auto auto;
+  min-width: 1.25rem;
+  height: 1.25rem;
+  padding-inline: .25rem;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: #e4b999;
+  color: #241912;
+  font: 700 .68rem/1 system-ui;
+}
+.admin-overlay .admin-notifications-button { position: relative; }
+.admin-overlay .admin-notifications-read { padding-inline: .6rem; width: auto; }
+.admin-notifications-group h3 { margin: .85rem 0 .25rem; font-size: .9rem; }
+.admin-notifications-group li[data-unread="true"] { border-inline-start: 2px solid #e4b999; padding-inline-start: .6rem; }
+
+.postulaciones-panel, .hf-finance { position: relative; }
+.admin-panel-toast[role="status"] { bottom: .65rem; top: auto; }
+.admin-panel-toast + .admin-panel-toast[role="alert"] { top: 3.5rem; }

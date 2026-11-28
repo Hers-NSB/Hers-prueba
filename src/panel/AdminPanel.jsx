@@ -48,6 +48,15 @@ export default function AdminPanel({ onClose }) {
   }
 
   useEffect(() => {
+    function preventPointerFocus(event) {
+      if (event.button === 0 && event.target instanceof Element &&
+          event.target.closest(".admin-overlay button, .admin-overlay .recharts-wrapper, .hf-dialog button, .hf-dialog .recharts-wrapper")) event.preventDefault();
+    }
+    document.addEventListener("mousedown", preventPointerFocus);
+    return () => document.removeEventListener("mousedown", preventPointerFocus);
+  }, []);
+
+  useEffect(() => {
     const previousOverflow = document.body.style.overflow;
     const previousPaddingRight = document.body.style.paddingRight;
     const scrollbarWidth =
@@ -136,7 +145,9 @@ export default function AdminPanel({ onClose }) {
 
         <main className="admin-workspace">
           <Suspense fallback={<AdminLoading>Cargando {sectionName}…</AdminLoading>}>
-            {activeSection === "dashboard" ? <AdminDashboardHome revision={revision} notices={errors} onDismiss={(id) => setErrors((current) => {
+            {activeSection === "dashboard" ? <AdminDashboardHome revision={revision} notices={errors} onReadAll={() => setErrors((current) =>
+              Object.fromEntries(Object.entries(current).map(([id, notice]) => [id, { ...notice, unread: false }]))
+            )} onDismiss={(id) => setErrors((current) => {
               const next = { ...current };
               delete next[id];
               return next;

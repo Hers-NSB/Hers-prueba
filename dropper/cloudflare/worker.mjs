@@ -1,4 +1,4 @@
-import {listManualDrops, saveManualDrops} from './manual-drops.mjs';
+import {listManualDrops, queueManualDrop, runManualDrops, saveManualDrops} from './manual-drops.mjs';
 import {adminPage} from './admin-page.mjs';
 import {cleanStorageState} from './recording-session.mjs';
 import {cleanWebDiagnostic, reportZip} from './web-report.mjs';
@@ -414,12 +414,14 @@ async function listAdminProfiles(env) {
 }
 
 async function listProfiles(request, env) {
-  const {results} = await env.DB.prepare(`SELECT ${columns}, encrypted_secrets FROM profiles WHERE encrypted_secrets NOT LIKE 'legacy:%' ORDER BY name COLLATE NOCASE`).all();
-  const status = request.headers.has('X-Dropper-Instance')
-    ? new Map((await desktopProfiles(request, env)).map((row) => [row.id, row]))
-    : new Map();
-  const profiles = await Promise.all(results.map(async row => ({
-    ...status.get(row.id), ...profile(row), telegram_users:(await decrypt(row.encrypted_secrets,row.id,env)).telegram_users ?? [],
+  const rows = request.headers.has('X-Dropper-Instance')
+    ? await desktopProfiles(request, env, true)
+    : (await env.DB.prepare(`SELECT ${columns}, encrypted_secrets FROM profiles
+        WHERE encrypted_secrets NOT LIKE 'legacy:%' ORDER BY name COLLATE NOCASE`).all()).results;
+  const profiles = await Promise.all(rows.map(async row => ({
+    ...profile(row),
+    ...(row.active_elsewhere !== undefined && {active_elsewhere:row.active_elsewhere,published_today:row.published_today}),
+    telegram_users:(await decrypt(row.encrypted_secrets,row.id,env)).telegram_users ?? [],
   })));
   return json({profiles, recording_session:await sharedSession(env)});
 }
@@ -687,22 +689,37 @@ async function dailyDrops(request, env) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(date.getTime()) ||
       date.toISOString().slice(0,10) !== day)
     throw new ApiError(400, 'Introduce una fecha válida');
-  const {results} = await env.DB.prepare(`SELECT d.creator_id,
-    COALESCE(p.creator_name, MAX(d.creator_name)) AS creator_name, d.drop_id,
-    SUM(1 - d.manual) AS automatic, SUM(d.manual) AS manual, MAX(d.confirmed_at) AS last_at, r.completed AS recording_completed,
-    (length(d.drop_id) > 32) AS scheduled
+  const [drops, models, hourly] = await env.DB.batch([
+    env.DB.prepare(`SELECT d.creator_id,
+      COALESCE(p.creator_name, MAX(d.creator_name)) AS creator_name, d.drop_id,
+      SUM(1 - d.manual) AS automatic, SUM(d.manual) AS manual, MAX(d.confirmed_at) AS last_at,
+      r.completed AS recording_completed, (length(d.drop_id) > 32) AS scheduled
+      FROM drop_publications d LEFT JOIN profiles p ON p.creator_id = d.creator_id
+      LEFT JOIN drop_recordings r ON r.creator_id = d.creator_id AND r.drop_id = d.drop_id
+      WHERE d.local_date = ? GROUP BY d.creator_id, d.drop_id
+      ORDER BY creator_name COLLATE NOCASE, d.creator_id, last_at DESC, d.drop_id`).bind(day),
+    env.DB.prepare(`SELECT creator_id, creator_name FROM profiles ORDER BY creator_name COLLATE NOCASE, creator_id`),
+    env.DB.prepare(`SELECT creator_id, strftime('%H', confirmed_at, 'unixepoch', '-4 hours') AS hour,
+      COUNT(*) AS posts FROM drop_publications WHERE local_date = ? GROUP BY creator_id, hour`).bind(day),
+  ]);
+  const result = {date:day,today,models:models.results,drops:drops.results,hourly:hourly.results};
+  if (new URL(request.url).searchParams.get('detail') !== 'daily') {
+    const monthly = await monthlyTotals(env, today.slice(0, 7));
+    const totals = new Map();
+    for (const row of monthly) totals.set(row.date, (totals.get(row.date) ?? 0) + row.drops);
+    result.monthly = [...totals].map(([date, total]) => ({date,total}));
+  }
+  return json(result);
+}
+
+async function monthlyTotals(env, month) {
+  const {results} = await env.DB.prepare(`SELECT d.local_date AS date, d.creator_id,
+    COALESCE(p.creator_name, MAX(d.creator_name)) AS creator_name,
+    COUNT(DISTINCT d.drop_id) AS drops, COUNT(*) AS posts
     FROM drop_publications d LEFT JOIN profiles p ON p.creator_id = d.creator_id
-    LEFT JOIN drop_recordings r ON r.creator_id = d.creator_id AND r.drop_id = d.drop_id
-    WHERE d.local_date = ? GROUP BY d.creator_id, d.drop_id
-    ORDER BY creator_name COLLATE NOCASE, d.creator_id, last_at DESC, d.drop_id`).bind(day).all();
-  const {results:models} = await env.DB.prepare(`SELECT creator_id, creator_name FROM profiles
-    ORDER BY creator_name COLLATE NOCASE, creator_id`).all();
-  const monthStart = today.slice(0, 7) + '-01';
-  const {results:monthly} = await env.DB.prepare(`SELECT local_date AS date, COUNT(*) AS total FROM (
-    SELECT local_date, creator_id, drop_id FROM drop_publications
-    WHERE local_date >= ? AND local_date <= ? GROUP BY local_date, creator_id, drop_id
-  ) GROUP BY local_date ORDER BY local_date`).bind(monthStart, today).all();
-  return json({date:day,today,models,drops:results,monthly});
+    WHERE d.local_date BETWEEN ? AND ? GROUP BY d.local_date, d.creator_id
+    ORDER BY d.local_date, d.creator_id`).bind(month + '-01', month + '-31').all();
+  return results;
 }
 
 async function adminHandle(request, env, path, hersOwner) {
@@ -713,8 +730,25 @@ async function adminHandle(request, env, path, hersOwner) {
   }
   if (request.method !== 'GET') originCheck(request);
   if (path === '/v1/admin/drops' && request.method === 'GET') return dailyDrops(request,env);
+  if (hersOwner && path === '/v1/admin/drops-month' && request.method === 'GET') {
+    const month = new URL(request.url).searchParams.get('month') ?? '';
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new ApiError(400, 'Introduce un mes válido');
+    return json({month, rows:await monthlyTotals(env, month)});
+  }
   if (hersOwner && path === '/v1/admin/manual-drops') {
     if (request.method === 'GET') return json(await listManualDrops(env));
+    if (request.method === 'POST') {
+      const input = await body(request, 512);
+      const key = await globalApi(env);
+      const now = new Date();
+      await queueManualDrop(env, input, (status, message) => new ApiError(status, message), now);
+      try {
+        await runManualDrops(env, now, async () => key, fetch, input.id);
+      } catch (error) {
+        console.error(JSON.stringify({event:'manual_drop_start', type:error.name}));
+      }
+      return json({queued:true}, 202);
+    }
     if (request.method === 'PUT') {
       await saveManualDrops(env, await body(request, 1_500_000),
         async () => listCreators(await globalApi(env)), (status, message) => new ApiError(status, message));
@@ -765,12 +799,14 @@ async function adminHandle(request, env, path, hersOwner) {
   if (path === '/v1/admin/profiles' && request.method === 'GET') return listAdminProfiles(env);
   if (path === '/v1/admin/active-bots' && request.method === 'GET') {
     const now = Date.now();
-    const {results} = await env.DB.prepare(`SELECT p.* FROM profiles p
+    const {results} = await env.DB.prepare(`SELECT p.*,
+      CASE WHEN a.last_seen > ? OR (l.expires_at > ? AND l.ready = 1) THEN 1 ELSE 0 END AS online
+      FROM profiles p
       LEFT JOIN bot_activity a ON a.profile_id = p.id AND a.revision = p.revision
       LEFT JOIN bot_leases l ON l.profile_id = p.id AND l.revision = p.revision
-      WHERE a.last_seen > ? OR (l.expires_at > ? AND l.ready = 1)
       ORDER BY p.name COLLATE NOCASE`).bind(now - 90_000, now).all();
-    return json({profiles: results.map(profile)});
+    const profiles = results.map((row) => ({...profile(row), online:Boolean(row.online)}));
+    return json({profiles: profiles.filter(({online}) => online), ...(hersOwner && {bots:profiles})});
   }
   if (path === '/v1/admin/resolve' && request.method === 'POST') {
     const input = await body(request);
@@ -820,7 +856,7 @@ async function adminHandle(request, env, path, hersOwner) {
   return json({id, name: creator.name, bot_id: botId, creator, revision: revision+1, updated_at: now});
 }
 
-const hersActions = /^\/(?:session|drops|manual-drops|active-bots|settings|agencykey|creators|access|resolve|profiles(?:\/[a-f0-9-]{36})?|recording-session(?:\/(?:active|connect|check|cancel|feed\/[a-f0-9-]{36}(?:\/(?:diagnostic|report))?))?)$/;
+const hersActions = /^\/(?:session|drops|drops-month|manual-drops|active-bots|settings|agencykey|creators|access|resolve|profiles(?:\/[a-f0-9-]{36})?|recording-session(?:\/(?:active|connect|check|cancel|feed\/[a-f0-9-]{36}(?:\/(?:diagnostic|report))?))?)$/;
 
 async function hersAdmin(request, env, action) {
   if (!hersActions.test(action)) throw new ApiError(404, 'Operación de Dropper no disponible');
@@ -888,18 +924,19 @@ async function botLease(request, env, id) {
   if (result.meta.changes) return json({acquired:true});
   const current = await env.DB.prepare('SELECT revision FROM profiles WHERE id = ?').bind(id).first();
   if (current?.revision !== revision) throw new ApiError(409, 'La configuración cambió. Pulsa Actualizar');
-  throw new ApiError(409, 'Este bot ya está activo en otra instancia');
+  throw new ApiError(409, 'Este bot ya está activo en otra PC o instancia de Dropper');
 }
 
-async function desktopProfiles(request, env) {
+async function desktopProfiles(request, env, details=false) {
   const now = Date.now();
   const day = caracasDate.format(new Date(now));
   const instance = request.headers.get('X-Dropper-Instance') ?? '';
-  const {results:profiles} = await env.DB.prepare(`SELECT p.id, p.revision, p.updated_at,
+  const fields = details ? `p.${columns.split(', ').join(', p.')}, p.encrypted_secrets` : 'p.id, p.revision, p.updated_at';
+  const {results:profiles} = await env.DB.prepare(`SELECT ${fields},
     EXISTS (SELECT 1 FROM bot_leases l WHERE l.profile_id = p.id AND l.expires_at > ? AND l.owner <> ?)
-      OR EXISTS (SELECT 1 FROM bot_activity a WHERE a.profile_id = p.id AND a.last_seen > ?) AS active_elsewhere,
+      OR EXISTS (SELECT 1 FROM bot_activity a WHERE a.profile_id = p.id AND a.revision = p.revision AND a.last_seen > ?) AS active_elsewhere,
     (SELECT COUNT(*) FROM drop_publications d WHERE d.local_date = ? AND d.creator_id = p.creator_id) AS published_today
-    FROM profiles p WHERE p.encrypted_secrets NOT LIKE 'legacy:%'`)
+    FROM profiles p WHERE p.encrypted_secrets NOT LIKE 'legacy:%' ORDER BY p.name COLLATE NOCASE`)
     .bind(now, instance, now - 90_000, day).all();
   return profiles;
 }
@@ -959,15 +996,15 @@ async function handle(request, env) {
     const row = await env.DB.prepare('SELECT * FROM profiles WHERE id = ?').bind(match[1]).first();
     if (!row) throw new ApiError(404, 'La configuración ya no existe');
     if (needsToken(row)) throw new ApiError(409, 'Vuelve a guardar el token en Conectores → Bots');
-    const secret = await decrypt(row.encrypted_secrets,row.id,env);
-    if (request.headers.get('X-Recorder-Protocol') !== '2')
+    const owner = request.headers.get('X-Dropper-Instance') ?? '';
+    if (request.headers.get('X-Recorder-Protocol') !== '2' || !instancePattern.test(owner))
       throw new ApiError(409, 'Actualiza la app de Windows antes de iniciar este bot');
     const now = Date.now();
-    const owner = request.headers.get('X-Dropper-Instance');
-    const active = await env.DB.prepare('SELECT owner FROM bot_leases WHERE profile_id = ? AND expires_at > ?')
+    const active = await env.DB.prepare('SELECT owner, revision FROM bot_leases WHERE profile_id = ? AND expires_at > ?')
       .bind(row.id, now).first();
-    if (active && active.owner !== owner) throw new ApiError(409, 'Este bot ya está activo en otra instancia');
-    if (owner && !active) throw new ApiError(409, 'Reserva el bot antes de iniciarlo');
+    if (active && active.owner !== owner) throw new ApiError(409, 'Este bot ya está activo en otra PC o instancia de Dropper');
+    if (active?.revision !== row.revision) throw new ApiError(409, 'Reserva el bot antes de iniciarlo');
+    const secret = await decrypt(row.encrypted_secrets,row.id,env);
     return json({...profile(row), telegram_users:secret.telegram_users ?? [],
       telegram_token:secret.telegram_token, api_key:await globalApi(env)});
   }
